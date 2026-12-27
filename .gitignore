@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Downloaded assets & generated scenes
+simready_cache/
+converted_assets/
+out_scene/
+out_threejs/
+out_godot/
+out_unity/
+out_blender/
+*.part
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

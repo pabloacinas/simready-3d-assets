@@ -1,0 +1,54 @@
+{
+  "scene_name": "SimReady_Acceptance_Scene_3D",
+  "objects": [
+    {
+      "name": "Crate_Base_Left",
+      "query": "caja de plastico negra",
+      "category": "storage",
+      "body_type": "static",
+      "rotation_y_deg": 10,
+      "placement": {
+        "mode": "floor_static",
+        "x": -0.35,
+        "z": 0.0
+      }
+    },
+    {
+      "name": "Toaster_On_Crate",
+      "query": "tostadora cocina",
+      "body_type": "dynamic",
+      "rotation_y_deg": -20,
+      "placement": {
+        "on_top_of": "Crate_Base_Left",
+        "offset_x": 0.0,
+        "offset_z": 0.0
+      },
+      "material_override": {
+        "roughness_scale": 0.92
+      }
+    },
+    {
+      "name": "Cardboard_Cube_Box",
+      "asset_id": "box_cube_a06",
+      "body_type": "dynamic",
+      "rotation_y_deg": -15,
+      "placement": {
+        "mode": "floor",
+        "x": 0.45,
+        "z": 0.15
+      }
+    },
+    {
+      "name": "Crate_Duplicate_Instance",
+      "query": "caja de plastico negra",
+      "category": "storage",
+      "body_type": "dynamic",
+      "rotation_y_deg": 45,
+      "placement": {
+        "mode": "floor",
+        "x": 0.45,
+        "z": -0.65
+      }
+    }
+  ]
+}

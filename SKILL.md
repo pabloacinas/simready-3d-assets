@@ -16,6 +16,10 @@ pip install -r <SKILL_DIR>/requirements.txt
 # or: pip install --user usd-core trimesh pygltflib numpy scipy pillow
 ```
 
+For the optional GLB optimization stage (`simready_optimize.py` or `--optimize`), Meshoptimizer's `gltfpack` is used automatically via either:
+- Native `gltfpack` binary in `PATH`, or
+- Node.js/npm (`npx --yes gltfpack`, no extra Python dependencies required).
+
 Scripts live under `scripts/` inside this skill directory (resolve `<SKILL_DIR>` to the directory containing this `SKILL.md`).
 
 ---
@@ -82,6 +86,57 @@ python3 <SKILL_DIR>/scripts/simready_inspect_convert.py convert \
 
 Every converted `.glb` preserves ORM PBR textures (`R=Occlusion, G=Roughness, B=Metallic`), normal maps, albedo, grounded pivot (`min_y = 0`), and embeds `CC-BY-4.0` attribution inside the glTF `asset.copyright` & `asset.extras` headers.
 
+### 3b. Optional GLB Optimization & Before/After Comparison (Three.js / Real-Time Games)
+
+Many SimReady assets contain 10k–500k+ triangles and 2K–4K textures designed for simulation. For real-time Three.js games (such as Deadfall), enable the optional **Meshoptimizer (`gltfpack`)** stage to reduce polygon complexity while preserving visual quality, UVs, PBR materials, smooth normals, and `CC-BY-4.0` attribution — **never modifying the original `.glb`**.
+
+**Option A — Integrated during USD conversion (exports both `<asset_id>.glb` and `<asset_id>_optimized.glb`):**
+
+```bash
+python3 <SKILL_DIR>/scripts/simready_inspect_convert.py convert \
+  ./simready_cache/assets/drum_steel_a01 \
+  --target threejs \
+  --out ./converted_assets \
+  --max-tex-size 512 \
+  --optimize \
+  --reduce-percent 75 \
+  --simplify-error 0.01 \
+  --compare-html
+```
+
+**Option B — Standalone on existing `.glb` file(s) or a folder:**
+
+```bash
+# Single GLB (writes drum_steel_a01_optimized.glb alongside original without modifying it)
+python3 <SKILL_DIR>/scripts/simready_optimize.py optimize \
+  ./converted_assets/drum_steel_a01.glb \
+  --reduce-percent 75 \
+  --max-tex-size 512 \
+  --compare-html ./converted_assets/compare.html
+
+# Batch optimize a directory + generate multi-asset Three.js visual comparator
+python3 <SKILL_DIR>/scripts/simready_optimize.py optimize \
+  ./converted_assets \
+  --out ./optimized_assets \
+  --reduce-percent 70 \
+  --max-tex-size 512 \
+  --compare-html ./optimized_assets/compare.html
+
+# Compare any two GLBs (metrics JSON + optional visual HTML comparator)
+python3 <SKILL_DIR>/scripts/simready_optimize.py compare \
+  ./converted_assets/drum_steel_a01.glb \
+  ./optimized_assets/drum_steel_a01_optimized.glb \
+  --out-html ./compare.html
+```
+
+Key optimization options:
+- `--reduce-percent <0-99>` (default `70`): target polygon reduction percentage (e.g. `70` targets keeping ~30% of triangles).
+- `--simplify-error <0-1>` (default `0.01`): maximum geometric deviation (1%) so complex shapes stop simplifying before degrading into blocky/low-poly artifacts.
+- `--max-tex-size <px>` / `--opt-max-tex-size <px>`: caps texture resolution reusing `resize_pil_image` and deduplicates identical embedded images (such as duplicated ORM maps).
+- `--crease-angle <deg>` (default `60`): generates smooth vertex normals when absent so simplified curved props remain smooth.
+- `--lock-borders`: locks open mesh border vertices (`-slb`).
+- Compatibility defaults: produces pure core glTF 2.0 (`-noq`, zero required extensions) compatible with stock Three.js `GLTFLoader`. Pass `--quantize` (`KHR_mesh_quantization`, native in Three.js r112+) or `--meshopt-compress` (`EXT_meshopt_compression`, requires `MeshoptDecoder`) for extra geometry savings.
+
 ### 4. Assemble Complete 3D Scene (Placement, Collisions, Materials, Attribution)
 
 Author a declarative `scene_spec.json` using explicit `asset_id` or natural-language `query`:
@@ -127,9 +182,12 @@ python3 <SKILL_DIR>/scripts/simready_scene_builder.py \
   --embed-glb
 ```
 
+Add `--optimize --reduce-percent 70` (and optionally `--opt-max-tex-size 512`, `--simplify-error 0.01`) to also generate non-destructive `assets/*_optimized.glb` models, point `scene_manifest.json` to them while preserving originals in `assets/*.glb`, and emit `compare_optimization.html` for visual inspection.
+
 Generated deliverables in `--out`:
-- `scene_manifest.json` — full transforms, AABB colliders, rigidbody physics, and provenance.
-- `assets/*.glb` & `assets/*_report.json` — converted PBR models + inspection reports.
+- `scene_manifest.json` — full transforms, AABB colliders, rigidbody physics, provenance, and (when `--optimize` is enabled) `optimization_summary`.
+- `assets/*.glb` & `assets/*_report.json` — converted PBR models + inspection reports (plus `assets/*_optimized.glb` and `assets/*_optimized_report.json` when `--optimize` is enabled).
+- `compare_optimization.html` — side-by-side Three.js visual comparator (when `--optimize` is enabled).
 - `ATTRIBUTIONS.md` & `LICENSES/CC-BY-4.0.txt` — complete license & attribution records.
 - Engine output: `index.html` (`threejs`), `scene.tscn` (`godot`), `SimReadySceneBuilder.cs` (`unity`), or `build_scene_blender.py` (`blender`).
 
@@ -141,3 +199,4 @@ Before delivering any generated 3D scene:
 1. Confirm zero duplicate downloads on a second run (`status == "cached_hit"`).
 2. Confirm every placed object has positive non-zero dimensions, valid physics (`mass_kg > 0`, friction/restitution), and grounded/stacked `y` coordinates without sibling AABB overlap.
 3. Confirm `ATTRIBUTIONS.md`, `LICENSES/CC-BY-4.0.txt`, and `.glb` `asset.copyright` all preserve `CC-BY-4.0` and the exact `package_id`.
+4. When `--optimize` is enabled, confirm original `.glb` files were not modified, UVs/materials/`CC-BY-4.0` headers are preserved in `*_optimized.glb`, and inspect `compare_optimization.html` (or `*_optimized_report.json`) to verify silhouette and shading quality.

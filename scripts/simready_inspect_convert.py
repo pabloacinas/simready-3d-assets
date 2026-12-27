@@ -521,15 +521,21 @@ def inspect_asset(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]], dic
     return report, meshes, mat_map
 
 
+def resize_pil_image(im: Image.Image, max_size: int) -> Image.Image:
+    """Convert PIL image to RGB/RGBA and downscale proportionally to fit max_size."""
+    out = im.copy()
+    if out.mode not in ("RGB", "RGBA"):
+        out = out.convert("RGB")
+    if max_size > 0 and max(out.size) > max_size:
+        out.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+    return out
+
+
 def load_pil_resized(tex_path: str | None, max_size: int) -> Image.Image | None:
     if not tex_path or not Path(tex_path).exists():
         return None
-    im = Image.open(tex_path)
-    if im.mode not in ("RGB", "RGBA"):
-        im = im.convert("RGB")
-    if max_size > 0 and max(im.size) > max_size:
-        im.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
-    return im
+    with Image.open(tex_path) as im:
+        return resize_pil_image(im, max_size)
 
 
 def convert_axis_and_ground(
@@ -685,6 +691,18 @@ def convert_asset(
     target: str,
     out_dir: Path,
     max_tex_size: int | None = None,
+    *,
+    optimize: bool = False,
+    reduce_percent: float = 70.0,
+    simplify_error: float = 0.01,
+    opt_max_tex_size: int | None = None,
+    crease_angle: float = 60.0,
+    lock_borders: bool = False,
+    quantize: bool = False,
+    meshopt_compress: bool = False,
+    compare_html: bool = False,
+    embed_glb: bool = False,
+    gltfpack_cmd: str | None = None,
 ) -> dict[str, Any]:
     if target not in ENGINE_PROFILES:
         raise ValueError(f"Unsupported target engine: {target}. Choose from {list(ENGINE_PROFILES)}")
@@ -775,6 +793,37 @@ def convert_asset(
         "extra_files": extra_files,
         "license_copied": str(lic_dst) if lic_dst.exists() else "",
     }
+
+    if optimize:
+        script_dir = Path(__file__).resolve().parent
+        if str(script_dir) not in sys.path:
+            sys.path.insert(0, str(script_dir))
+        import simready_optimize as opt  # noqa: E402
+
+        opt_glb_path = out_dir / f"{asset_id}_optimized.glb"
+        opt_report = opt.optimize_glb(
+            glb_path,
+            opt_glb_path,
+            reduce_percent=reduce_percent,
+            simplify_error=simplify_error,
+            max_tex_size=opt_max_tex_size,
+            crease_angle=crease_angle,
+            lock_borders=lock_borders,
+            quantize=quantize,
+            meshopt_compress=meshopt_compress,
+            gltfpack_cmd=gltfpack_cmd,
+            write_report=True,
+        )
+        if compare_html:
+            cmp_html = opt.write_comparison_html(
+                [opt_report],
+                out_dir / f"compare_{asset_id}.html",
+                embed_glb=embed_glb,
+                title=f"SimReady Comparador — {asset_id}",
+            )
+            opt_report["compare_html"] = str(cmp_html)
+        report["optimization"] = opt_report
+
     report_path = out_dir / f"{asset_id}_report.json"
     report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     return report
@@ -793,6 +842,17 @@ def main() -> int:
     p_conv.add_argument("--target", choices=list(ENGINE_PROFILES.keys()), default="threejs")
     p_conv.add_argument("--out", type=Path, required=True)
     p_conv.add_argument("--max-tex-size", type=int, default=None)
+    p_conv.add_argument("--optimize", action="store_true", help="Also export a non-destructive optimized GLB via Meshoptimizer (gltfpack)")
+    p_conv.add_argument("--reduce-percent", type=float, default=70.0, help="Target polygon reduction percentage [0-99] when --optimize is enabled (default: 70)")
+    p_conv.add_argument("--simplify-error", type=float, default=0.01, help="Max simplification error ratio (0-1, default: 0.01)")
+    p_conv.add_argument("--opt-max-tex-size", type=int, default=None, help="Optional separate max texture size for optimized GLB only")
+    p_conv.add_argument("--crease-angle", type=float, default=60.0, help="Smooth normal crease angle in degrees (default: 60)")
+    p_conv.add_argument("--lock-borders", action="store_true", help="Lock open mesh border vertices during simplification")
+    p_conv.add_argument("--quantize", action="store_true", help="Enable KHR_mesh_quantization in optimized GLB")
+    p_conv.add_argument("--meshopt-compress", action="store_true", help="Enable EXT_meshopt_compression (requires MeshoptDecoder in Three.js)")
+    p_conv.add_argument("--compare-html", action="store_true", help="Generate side-by-side Three.js comparison HTML when --optimize is enabled")
+    p_conv.add_argument("--embed-glb", action="store_true", help="Embed GLBs as base64 in generated comparison HTML")
+    p_conv.add_argument("--gltfpack-cmd", type=str, default=None, help="Override gltfpack command")
     p_conv.add_argument("--json", action="store_true", dest="as_json")
 
     args = parser.parse_args()
@@ -813,7 +873,23 @@ def main() -> int:
         return 0
 
     if args.cmd == "convert":
-        report = convert_asset(args.path, args.target, args.out, max_tex_size=args.max_tex_size)
+        report = convert_asset(
+            args.path,
+            args.target,
+            args.out,
+            max_tex_size=args.max_tex_size,
+            optimize=args.optimize,
+            reduce_percent=args.reduce_percent,
+            simplify_error=args.simplify_error,
+            opt_max_tex_size=args.opt_max_tex_size,
+            crease_angle=args.crease_angle,
+            lock_borders=args.lock_borders,
+            quantize=args.quantize,
+            meshopt_compress=args.meshopt_compress,
+            compare_html=args.compare_html,
+            embed_glb=args.embed_glb,
+            gltfpack_cmd=args.gltfpack_cmd,
+        )
         if args.as_json:
             print(json.dumps(report, indent=2, ensure_ascii=False))
         else:
@@ -823,6 +899,16 @@ def main() -> int:
             print(f"  Y-up Size (m): {c['converted_size_y_up_m']}")
             if c["extra_files"]:
                 print(f"  Engine files:  {c['extra_files']}")
+            if "optimization" in report:
+                o = report["optimization"]
+                print(
+                    f"  Optimized GLB: {o['optimized']['path']} "
+                    f"({o['optimized']['file_size_mb']:.2f} MB, -{o['delta']['size_reduction_pct']:.1f}% size | "
+                    f"{o['original']['triangles']:,} -> {o['optimized']['triangles']:,} tris, "
+                    f"-{o['delta']['triangle_reduction_pct']:.1f}%)"
+                )
+                if o.get("compare_html"):
+                    print(f"  Compare HTML:  {o['compare_html']}")
         return 0
 
     return 0

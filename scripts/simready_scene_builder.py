@@ -29,6 +29,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 import simready_catalog as catalog  # noqa: E402
 import simready_fetch as fetcher  # noqa: E402
 import simready_inspect_convert as conv  # noqa: E402
+import simready_optimize as opt  # noqa: E402
 
 
 def compute_rotated_xz(width: float, depth: float, yaw_deg: float) -> tuple[float, float]:
@@ -91,11 +92,13 @@ def resolve_scene_placements(
 
         phys = rep["physics"]
         body_type = obj.get("body_type") or ("static" if mode == "floor_static" else "dynamic")
+        opt_info = rep.get("optimization")
+        glb_rel = f"assets/{aid}_optimized.glb" if opt_info else f"assets/{aid}.glb"
 
         entry: dict[str, Any] = {
             "name": name,
             "asset_id": aid,
-            "glb_file": f"assets/{aid}.glb",
+            "glb_file": glb_rel,
             "position": pos,
             "rotation_y_deg": yaw_deg,
             "scale": scale,
@@ -117,6 +120,16 @@ def resolve_scene_placements(
             "material_override": obj.get("material_override", {}),
             "licensing": rep["licensing"],
         }
+        if opt_info:
+            entry["original_glb_file"] = f"assets/{aid}.glb"
+            entry["optimization"] = {
+                "triangles_before": opt_info["original"]["triangles"],
+                "triangles_after": opt_info["optimized"]["triangles"],
+                "triangle_reduction_pct": opt_info["delta"]["triangle_reduction_pct"],
+                "size_mb_before": opt_info["original"]["file_size_mb"],
+                "size_mb_after": opt_info["optimized"]["file_size_mb"],
+                "size_reduction_pct": opt_info["delta"]["size_reduction_pct"],
+            }
 
         # Auto-resolve horizontal collisions among siblings sharing the same support
         if placement.get("auto_avoid_overlap", True):
@@ -452,6 +465,7 @@ def write_threejs_viewer(
     import {{ OrbitControls }} from 'three/addons/controls/OrbitControls.js';
     import {{ GLTFLoader }} from 'three/addons/loaders/GLTFLoader.js';
     import {{ RoomEnvironment }} from 'three/addons/environments/RoomEnvironment.js';
+    import {{ MeshoptDecoder }} from 'three/addons/libs/meshopt_decoder.module.js';
 
     const MANIFEST = {manifest_json};
     const EMBEDDED_GLBS = {embedded_json};
@@ -509,6 +523,7 @@ def write_threejs_viewer(
     scene.add(colliderGroup);
 
     const loader = new GLTFLoader();
+    loader.setMeshoptDecoder(MeshoptDecoder);
     const listEl = document.getElementById('objectList');
     const licEl = document.getElementById('licenseBox');
     const statusEl = document.getElementById('status');
@@ -533,13 +548,16 @@ def write_threejs_viewer(
       // Sidebar card
       const card = document.createElement('div');
       card.className = 'card';
+      const optLine = obj.optimization
+        ? `<br/><b>Opt:</b> ${{obj.optimization.triangles_after.toLocaleString('es-ES')}} tris (-${{obj.optimization.triangle_reduction_pct}}%) · ${{obj.optimization.size_mb_after}} MB (-${{obj.optimization.size_reduction_pct}}%)`
+        : '';
       card.innerHTML = `
         <div class="card-title">${{obj.name}}</div>
         <div class="kv">
           <b>Asset:</b> ${{obj.asset_id}}<br/>
           <b>Dim (m):</b> ${{cw.toFixed(2)}} × ${{ch.toFixed(2)}} × ${{cd.toFixed(2)}}<br/>
           <b>Pos:</b> (${{obj.position.map(v => v.toFixed(2)).join(', ')}}) · <b>Soporte:</b> ${{obj.support}}<br/>
-          <b>Física:</b> ${{obj.physics.body_type}} · ${{obj.physics.mass_kg}} kg · μ=${{obj.physics.dynamic_friction}} · e=${{obj.physics.restitution}}
+          <b>Física:</b> ${{obj.physics.body_type}} · ${{obj.physics.mass_kg}} kg · μ=${{obj.physics.dynamic_friction}} · e=${{obj.physics.restitution}}${{optLine}}
         </div>
       `;
       card.onclick = () => {{
@@ -629,6 +647,16 @@ def build_scene(
     max_tex_size: int | None = None,
     embed_glb: bool = False,
     offline_cache: bool = False,
+    *,
+    optimize: bool = False,
+    reduce_percent: float = 70.0,
+    simplify_error: float = 0.01,
+    opt_max_tex_size: int | None = None,
+    crease_angle: float = 60.0,
+    lock_borders: bool = False,
+    quantize: bool = False,
+    meshopt_compress: bool = False,
+    gltfpack_cmd: str | None = None,
 ) -> dict[str, Any]:
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     scene_name = spec.get("scene_name", spec_path.stem)
@@ -671,16 +699,31 @@ def build_scene(
     assets_out = out_dir / "assets"
     assets_out.mkdir(parents=True, exist_ok=True)
     asset_reports: dict[str, dict[str, Any]] = {}
+    opt_comparisons: list[dict[str, Any]] = []
     for aid in resolved_ids:
         asset_reports[aid] = conv.convert_asset(
-            local_dirs[aid], target=target, out_dir=assets_out, max_tex_size=max_tex_size
+            local_dirs[aid],
+            target=target,
+            out_dir=assets_out,
+            max_tex_size=max_tex_size,
+            optimize=optimize,
+            reduce_percent=reduce_percent,
+            simplify_error=simplify_error,
+            opt_max_tex_size=opt_max_tex_size,
+            crease_angle=crease_angle,
+            lock_borders=lock_borders,
+            quantize=quantize,
+            meshopt_compress=meshopt_compress,
+            gltfpack_cmd=gltfpack_cmd,
         )
+        if optimize and "optimization" in asset_reports[aid]:
+            opt_comparisons.append(asset_reports[aid]["optimization"])
 
     # 4. Compute grounded, collision-free placements
     placed = resolve_scene_placements(spec_objects, asset_reports)
 
     # 5. Assemble universal scene manifest
-    manifest = {
+    manifest: dict[str, Any] = {
         "schema_version": "1.0",
         "scene_name": scene_name,
         "target_engine": target,
@@ -688,6 +731,23 @@ def build_scene(
         "fetch_summary": fetch_summary,
         "objects": placed,
     }
+    if opt_comparisons:
+        tri_before = sum(c["original"]["triangles"] for c in opt_comparisons)
+        tri_after = sum(c["optimized"]["triangles"] for c in opt_comparisons)
+        sz_before = sum(c["original"]["file_size_bytes"] for c in opt_comparisons)
+        sz_after = sum(c["optimized"]["file_size_bytes"] for c in opt_comparisons)
+        manifest["optimization_summary"] = {
+            "enabled": True,
+            "unique_assets_optimized": len(opt_comparisons),
+            "reduce_percent_requested": reduce_percent,
+            "simplify_error": simplify_error,
+            "total_triangles_before": tri_before,
+            "total_triangles_after": tri_after,
+            "triangle_reduction_pct": round((1.0 - tri_after / tri_before) * 100.0, 2) if tri_before else 0.0,
+            "total_size_bytes_before": sz_before,
+            "total_size_bytes_after": sz_after,
+            "size_reduction_pct": round((1.0 - sz_after / sz_before) * 100.0, 2) if sz_before else 0.0,
+        }
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = out_dir / "scene_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -697,6 +757,14 @@ def build_scene(
 
     # 7. Generate target engine scene output
     generated_files = [str(manifest_path), str(attr_path)]
+    if opt_comparisons:
+        cmp_html = opt.write_comparison_html(
+            opt_comparisons,
+            out_dir / "compare_optimization.html",
+            embed_glb=embed_glb,
+            title=f"SimReady Comparador — {scene_name}",
+        )
+        generated_files.append(str(cmp_html))
     if target == "threejs":
         generated_files.append(str(write_threejs_viewer(out_dir, manifest, embed_glb=embed_glb)))
     elif target == "godot":
@@ -706,7 +774,7 @@ def build_scene(
     elif target == "blender":
         generated_files.append(str(write_blender_scene_script(out_dir, scene_name)))
 
-    return {
+    result_summary: dict[str, Any] = {
         "scene_name": scene_name,
         "target_engine": target,
         "unique_assets": len(resolved_ids),
@@ -714,6 +782,9 @@ def build_scene(
         "fetch_summary": fetch_summary,
         "generated_files": generated_files,
     }
+    if "optimization_summary" in manifest:
+        result_summary["optimization_summary"] = manifest["optimization_summary"]
+    return result_summary
 
 
 def main() -> int:
@@ -724,6 +795,15 @@ def main() -> int:
     parser.add_argument("--cache", type=Path, default=Path("./simready_cache"))
     parser.add_argument("--index", type=Path, default=catalog.DEFAULT_INDEX)
     parser.add_argument("--max-tex-size", type=int, default=None)
+    parser.add_argument("--optimize", action="store_true", help="Export non-destructive optimized GLBs via Meshoptimizer (gltfpack) and use them in the scene")
+    parser.add_argument("--reduce-percent", type=float, default=70.0, help="Target polygon reduction percentage [0-99] when --optimize is enabled (default: 70)")
+    parser.add_argument("--simplify-error", type=float, default=0.01, help="Max simplification error ratio (0-1, default: 0.01)")
+    parser.add_argument("--opt-max-tex-size", type=int, default=None, help="Optional separate max texture size for optimized GLBs only")
+    parser.add_argument("--crease-angle", type=float, default=60.0, help="Smooth normal crease angle in degrees (default: 60)")
+    parser.add_argument("--lock-borders", action="store_true", help="Lock open mesh border vertices during simplification")
+    parser.add_argument("--quantize", action="store_true", help="Enable KHR_mesh_quantization in optimized GLBs")
+    parser.add_argument("--meshopt-compress", action="store_true", help="Enable EXT_meshopt_compression (requires MeshoptDecoder in Three.js)")
+    parser.add_argument("--gltfpack-cmd", type=str, default=None, help="Override gltfpack executable command")
     parser.add_argument("--embed-glb", action="store_true", help="Embed GLBs as base64 in Three.js HTML viewer")
     parser.add_argument("--offline-cache", action="store_true")
     parser.add_argument("--json", action="store_true", dest="as_json")
@@ -738,6 +818,15 @@ def main() -> int:
         max_tex_size=args.max_tex_size,
         embed_glb=args.embed_glb,
         offline_cache=args.offline_cache,
+        optimize=args.optimize,
+        reduce_percent=args.reduce_percent,
+        simplify_error=args.simplify_error,
+        opt_max_tex_size=args.opt_max_tex_size,
+        crease_angle=args.crease_angle,
+        lock_borders=args.lock_borders,
+        quantize=args.quantize,
+        meshopt_compress=args.meshopt_compress,
+        gltfpack_cmd=args.gltfpack_cmd,
     )
     if args.as_json:
         print(json.dumps(summary, indent=2, ensure_ascii=False))
@@ -745,6 +834,14 @@ def main() -> int:
         print(f"Built scene '{summary['scene_name']}' for {summary['target_engine']}:")
         print(f"  Unique assets:    {summary['unique_assets']}")
         print(f"  Placed instances: {summary['placed_instances']}")
+        if "optimization_summary" in summary:
+            o = summary["optimization_summary"]
+            print(
+                f"  Optimization:     {o['total_triangles_before']:,} -> {o['total_triangles_after']:,} tris "
+                f"(-{o['triangle_reduction_pct']:.1f}%) | "
+                f"{o['total_size_bytes_before']/1048576:.2f} -> {o['total_size_bytes_after']/1048576:.2f} MB "
+                f"(-{o['size_reduction_pct']:.1f}%)"
+            )
         for f in summary["generated_files"]:
             print(f"  Output:           {f}")
     return 0

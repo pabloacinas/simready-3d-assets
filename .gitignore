@@ -9,11 +9,13 @@ venv/
 # Downloaded assets & generated scenes
 simready_cache/
 converted_assets/
+optimized_assets/
 out_scene/
 out_threejs/
 out_godot/
 out_unity/
 out_blender/
+out_validation/
 *.part
 
 # OS / Editor
